@@ -1,0 +1,15 @@
+[package]
+name = "trayhide"
+version = "1.0.0"
+edition = "2024"
+description = "Ultra-lightweight macOS menu bar icon hider in Rust (zero permissions, zero telemetry)"
+
+[dependencies]
+# Zero third-party Rust crates: 0 supply-chain risk, 0 telemetry, tiny native binary.
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
