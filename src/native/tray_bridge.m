@@ -1,9 +1,12 @@
 #import "bridge.h"
 #import <Cocoa/Cocoa.h>
 
-static NSString *const kLaunchAgentLabel = @"com.trayhide.app";
+static NSString *const kLaunchAgentLabel  = @"com.trayhide.app";
+static NSString *const kToggleAutosave    = @"TrayHideToggle";
+static NSString *const kSeparatorAutosave = @"TrayHideSeparator";
+static NSString *const kTogglePosKey      = @"NSStatusItem Preferred Position TrayHideToggle";
+static NSString *const kSeparatorPosKey   = @"NSStatusItem Preferred Position TrayHideSeparator";
 static const CGFloat kHiddenSeparatorWidth = 10000.0;
-static const CGFloat kVisibleSeparatorWidth = 14.0;
 
 static NSString *launch_agent_plist_path(void) {
     return [[NSHomeDirectory() stringByAppendingPathComponent:@"Library/LaunchAgents"]
@@ -85,21 +88,6 @@ static NSImage *make_chevron_icon(BOOL pointLeft) {
     return img;
 }
 
-static NSImage *make_separator_icon(void) {
-    NSImage *img = [NSImage imageWithSize:NSMakeSize(10, 18) flipped:NO drawingHandler:^BOOL(NSRect rect) {
-        [[NSColor colorWithWhite:0.0 alpha:0.55] setStroke];
-        NSBezierPath *line = [NSBezierPath bezierPath];
-        line.lineWidth = 1.4;
-        line.lineCapStyle = NSLineCapStyleRound;
-        [line moveToPoint:NSMakePoint(5.0, 4.0)];
-        [line lineToPoint:NSMakePoint(5.0, 14.0)];
-        [line stroke];
-        return YES;
-    }];
-    img.template = YES;
-    return img;
-}
-
 @interface TrayHideAppDelegate : NSObject <NSApplicationDelegate>
 @property (nonatomic, strong) NSStatusItem *toggleItem;
 @property (nonatomic, strong) NSStatusItem *separatorItem;
@@ -132,7 +120,7 @@ static TrayHideAppDelegate *g_delegate = nil;
     self.miToggle.target = self;
     [menu addItem:self.miToggle];
 
-    NSMenuItem *miHint = [[NSMenuItem alloc] initWithTitle:@"Hold ⌘ and drag icons left of `|` to hide" action:nil keyEquivalent:@""];
+    NSMenuItem *miHint = [[NSMenuItem alloc] initWithTitle:@"Hold ⌘ and drag › to choose where hiding starts" action:nil keyEquivalent:@""];
     miHint.enabled = NO;
     [menu addItem:miHint];
 
@@ -182,24 +170,15 @@ static TrayHideAppDelegate *g_delegate = nil;
 
     NSStatusBar *bar = [NSStatusBar systemStatusBar];
 
-    // Create toggleItem FIRST (stays on right), then separatorItem SECOND (placed immediately to its LEFT!).
-    self.toggleItem = [bar statusItemWithLength:20.0];
-    self.toggleItem.autosaveName = @"TrayHideToggle";
+    self.toggleItem = [bar statusItemWithLength:22.0];
+    self.toggleItem.autosaveName = kToggleAutosave;
     self.toggleItem.button.image = make_chevron_icon(NO);
-    self.toggleItem.button.toolTip = @"TrayHide — Left-click: toggle icons · Right-click: settings";
+    self.toggleItem.button.toolTip = @"TrayHide — Left-click: hide/show icons to the left · ⌘+drag to reposition · Right-click: settings";
     self.toggleItem.button.target = self;
     self.toggleItem.button.action = @selector(onToggleClicked:);
     [self.toggleItem.button sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
 
-    self.separatorItem = [bar statusItemWithLength:kVisibleSeparatorWidth];
-    self.separatorItem.autosaveName = @"TrayHideSeparator";
-    self.separatorItem.button.image = make_separator_icon();
-    self.separatorItem.button.toolTip = @"Hold ⌘ and drag menu bar icons to the LEFT of this bar to hide them";
-    self.separatorItem.button.target = self;
-    self.separatorItem.button.action = @selector(onSeparatorClicked:);
-    [self.separatorItem.button sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
-
-    // Let macOS finish restoring autosaveName frames before applying initial collapsed state.
+    // Let macOS finish restoring autosaveName position before applying initial collapsed state.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self applyCollapsed:(self.initialCollapsed != 0)
                     autohide:self.initialAutohide
@@ -209,11 +188,47 @@ static TrayHideAppDelegate *g_delegate = nil;
     });
 }
 
-- (BOOL)separatorIsLeftOfToggle {
-    NSWindow *sepWin = self.separatorItem.button.window;
+- (double)toggleRightEdgeDistance {
+    // Prefer macOS's canonical autosaveName sort key (invariant across multi-monitor DPI/widths).
+    NSNumber *pref = [[NSUserDefaults standardUserDefaults] objectForKey:kTogglePosKey];
+    if (pref != nil && pref.doubleValue > 0.0) {
+        return pref.doubleValue;
+    }
     NSWindow *togWin = self.toggleItem.button.window;
-    if (!sepWin || !togWin) return YES;
-    return sepWin.frame.origin.x < togWin.frame.origin.x;
+    if (togWin && togWin.screen && togWin.frame.size.width > 0.0) {
+        double dist = (double)(NSMaxX(togWin.screen.frame) - NSMaxX(togWin.frame));
+        if (dist >= 0.0) {
+            return dist;
+        }
+    }
+    return 0.0;
+}
+
+- (void)installHiddenSeparator {
+    NSStatusBar *bar = [NSStatusBar systemStatusBar];
+    if (self.separatorItem) {
+        [bar removeStatusItem:self.separatorItem];
+        self.separatorItem = nil;
+    }
+
+    // Place invisible 10000pt barrier strictly inside toggleItem's span (togglePos + 12pt),
+    // which guarantees it always sits immediately LEFT of toggleItem and RIGHT of the next icon.
+    double toggleDist = [self toggleRightEdgeDistance];
+    [[NSUserDefaults standardUserDefaults] setDouble:(toggleDist + 12.0) forKey:kSeparatorPosKey];
+
+    NSStatusItem *sep = [bar statusItemWithLength:kHiddenSeparatorWidth];
+    sep.autosaveName = kSeparatorAutosave;
+    sep.button.image = nil;
+    sep.button.toolTip = nil;
+    sep.button.enabled = NO;
+    self.separatorItem = sep;
+}
+
+- (void)removeHiddenSeparator {
+    if (self.separatorItem) {
+        [[NSStatusBar systemStatusBar] removeStatusItem:self.separatorItem];
+        self.separatorItem = nil;
+    }
 }
 
 - (void)cancelAutohideTimer {
@@ -241,27 +256,15 @@ static TrayHideAppDelegate *g_delegate = nil;
                  login:(BOOL)login
         armAutohideNow:(BOOL)armAutohide {
     self.autohideSeconds = autohideSec;
-
-    // Safety check: NEVER expand separatorItem to 10000pt if user accidentally dragged `|` to the RIGHT of `›`!
-    if (collapsed && !self.isCollapsed && ![self separatorIsLeftOfToggle]) {
-        collapsed = NO;
-    }
-
     self.isCollapsed = collapsed;
 
     if (collapsed) {
         [self cancelAutohideTimer];
-        self.separatorItem.button.image = nil;
-        self.separatorItem.button.toolTip = nil;
-        self.separatorItem.button.enabled = NO;
-        self.separatorItem.length = kHiddenSeparatorWidth;
+        [self installHiddenSeparator];
         self.toggleItem.button.image = make_chevron_icon(YES); // ‹
         self.miToggle.title = @"Show Hidden Icons";
     } else {
-        self.separatorItem.length = kVisibleSeparatorWidth;
-        self.separatorItem.button.enabled = YES;
-        self.separatorItem.button.image = make_separator_icon();
-        self.separatorItem.button.toolTip = @"Hold ⌘ and drag menu bar icons to the LEFT of this bar to hide them";
+        [self removeHiddenSeparator];
         self.toggleItem.button.image = make_chevron_icon(NO);  // ›
         self.miToggle.title = @"Hide Icons";
         if (armAutohide) {
@@ -290,6 +293,9 @@ static TrayHideAppDelegate *g_delegate = nil;
 
 - (void)onToggleClicked:(id)sender {
     NSEvent *ev = [NSApp currentEvent];
+    if ((ev.modifierFlags & NSEventModifierFlagCommand) != 0) {
+        return;
+    }
     BOOL rightClick = (ev.type == NSEventTypeRightMouseUp) ||
                       ((ev.modifierFlags & NSEventModifierFlagOption) != 0);
     if (rightClick) {
@@ -297,15 +303,6 @@ static TrayHideAppDelegate *g_delegate = nil;
         return;
     }
     trayhide_rust_on_action(TRAYHIDE_ACT_TOGGLE, self.isCollapsed ? 0 : 1);
-}
-
-- (void)onSeparatorClicked:(id)sender {
-    NSEvent *ev = [NSApp currentEvent];
-    if (ev.type == NSEventTypeRightMouseUp) {
-        [self showContextMenuFromButton:self.separatorItem.button];
-    } else {
-        trayhide_rust_on_action(TRAYHIDE_ACT_TOGGLE, 1);
-    }
 }
 
 - (void)onMenuToggle:(id)s           { trayhide_rust_on_action(TRAYHIDE_ACT_TOGGLE, self.isCollapsed ? 0 : 1); }
@@ -316,7 +313,7 @@ static TrayHideAppDelegate *g_delegate = nil;
 - (void)onToggleStartCollapsed:(id)s { trayhide_rust_on_action(TRAYHIDE_ACT_TOGGLE_START_HID, 0); }
 - (void)onToggleLogin:(id)s          { trayhide_rust_on_action(TRAYHIDE_ACT_TOGGLE_LOGIN, 0); }
 - (void)onQuit:(id)s {
-    self.separatorItem.length = kVisibleSeparatorWidth;
+    [self removeHiddenSeparator];
     [NSApp terminate:nil];
 }
 

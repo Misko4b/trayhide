@@ -37,7 +37,7 @@ fn state() -> &'static Mutex<AppState> {
         if unsafe { trayhide_macos_is_launch_at_login_enabled() != 0 } {
             cfg.launch_at_login = true;
         }
-        // On first-ever launch, start expanded so user immediately sees `| ›` and can Cmd+drag icons left of `|`.
+        // On first-ever launch, start expanded so user immediately sees `›` and can Cmd+drag it into place.
         let initial_collapsed = !is_first_run && cfg.start_collapsed;
         Mutex::new(AppState {
             config: cfg,
@@ -121,8 +121,9 @@ fn main() {
                     "TrayHide v{VERSION} — ultra-lightweight macOS menu bar icon hider
 
 HOW TO USE:
-  1. Hold Cmd (⌘) and drag any menu bar icon to the LEFT of the `|` separator.
-  2. Left-click `›` to hide all icons left of `|` (click `‹` to reveal them).
+  1. Hold Cmd (⌘) and drag `›` to the right of all icons you want to hide
+     (or drag individual icons left/right of `›`).
+  2. Left-click `›` to hide everything to its left (click `‹` to reveal).
   3. Right-click `‹` / `›` for auto-hide timer, autostart, and quit.
 
 PERMISSIONS & PRIVACY:
