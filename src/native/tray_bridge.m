@@ -230,9 +230,10 @@ static TrayHideAppDelegate *g_delegate = nil;
     NSAppearance *app = self.toggleItem.button.effectiveAppearance ?: NSApp.effectiveAppearance;
     NSAppearanceName best = [app bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]];
     if ([best isEqualToString:NSAppearanceNameDarkAqua]) {
-        return [NSColor colorWithSRGBRed:(42.0 / 255.0) green:(42.0 / 255.0) blue:(42.0 / 255.0) alpha:1.0];
+        // Exact sRGB color of macOS Dark Mode menu bar with Reduce Transparency (#202020)
+        return [NSColor colorWithSRGBRed:(32.0 / 255.0) green:(32.0 / 255.0) blue:(32.0 / 255.0) alpha:1.0];
     }
-    return [NSColor colorWithSRGBRed:(245.0 / 255.0) green:(245.0 / 255.0) blue:(245.0 / 255.0) alpha:1.0];
+    return [NSColor colorWithSRGBRed:(246.0 / 255.0) green:(246.0 / 255.0) blue:(246.0 / 255.0) alpha:1.0];
 }
 
 - (double)toggleRightEdgeDistance {
