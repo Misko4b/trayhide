@@ -205,6 +205,12 @@ static TrayHideAppDelegate *g_delegate = nil;
                                              selector:@selector(onEnvironmentChanged:)
                                                  name:NSApplicationDidChangeScreenParametersNotification
                                                object:nil];
+    if (self.toggleItem.button.window) {
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(onEnvironmentChanged:)
+                                                     name:NSWindowDidMoveNotification
+                                                   object:self.toggleItem.button.window];
+    }
     [[NSDistributedNotificationCenter defaultCenter] addObserver:self
                                                         selector:@selector(onEnvironmentChanged:)
                                                             name:@"AppleInterfaceThemeChangedNotification"
@@ -212,6 +218,13 @@ static TrayHideAppDelegate *g_delegate = nil;
 
     // Let macOS finish restoring autosaveName position before applying initial collapsed state.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.65 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (self.toggleItem.button.window) {
+            [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidMoveNotification object:self.toggleItem.button.window];
+            [[NSNotificationCenter defaultCenter] addObserver:self
+                                                     selector:@selector(onEnvironmentChanged:)
+                                                         name:NSWindowDidMoveNotification
+                                                       object:self.toggleItem.button.window];
+        }
         [self applyCollapsed:(self.initialCollapsed != 0)
                     autohide:self.initialAutohide
               startCollapsed:(self.initialStartCollapsed != 0)
@@ -236,12 +249,9 @@ static TrayHideAppDelegate *g_delegate = nil;
     return [NSColor colorWithSRGBRed:(246.0 / 255.0) green:(246.0 / 255.0) blue:(246.0 / 255.0) alpha:1.0];
 }
 
-- (double)toggleRightEdgeDistance {
-    // Prefer macOS's canonical autosaveName sort key (invariant across multi-monitor DPI/widths).
-    NSNumber *pref = [[NSUserDefaults standardUserDefaults] objectForKey:kTogglePosKey];
-    if (pref != nil && pref.doubleValue > 0.0) {
-        return pref.doubleValue;
-    }
+// Live distance from the right edge of its display to toggleItem's right edge.
+// Always prefers live NSWindow geometry (tracks dynamic right-side icons like AirPods/Focus/Mic immediately!).
+- (double)liveToggleRightEdgeDistance {
     NSWindow *togWin = self.toggleItem.button.window;
     if (togWin && togWin.screen && togWin.frame.size.width > 0.0) {
         double dist = (double)(NSMaxX(togWin.screen.frame) - NSMaxX(togWin.frame));
@@ -249,7 +259,17 @@ static TrayHideAppDelegate *g_delegate = nil;
             return dist;
         }
     }
-    return 0.0;
+    NSNumber *pref = [[NSUserDefaults standardUserDefaults] objectForKey:kTogglePosKey];
+    return pref ? pref.doubleValue : 0.0;
+}
+
+// Canonical macOS autosaveName sort key for Classic Push fallback mode.
+- (double)preferredToggleSortKey {
+    NSNumber *pref = [[NSUserDefaults standardUserDefaults] objectForKey:kTogglePosKey];
+    if (pref != nil && pref.doubleValue > 0.0) {
+        return pref.doubleValue;
+    }
+    return [self liveToggleRightEdgeDistance];
 }
 
 - (CGFloat)barrierWidthForScreens {
@@ -305,7 +325,9 @@ static TrayHideAppDelegate *g_delegate = nil;
     }
 
     CGFloat primaryH = screens.firstObject.frame.size.height;
-    double toggleRightDist = [self toggleRightEdgeDistance];
+    double toggleRightDist = [self liveToggleRightEdgeDistance];
+    NSWindow *togWin = self.toggleItem.button.window;
+    CGFloat toggleExpectedW = (togWin && togWin.frame.size.width > 12.0) ? togWin.frame.size.width : 38.0;
     NSColor *bgColor = [self solidMenuBarColor];
 
     // Query onscreen layer-25 menu bar status items (requires ZERO macOS permissions).
@@ -339,18 +361,20 @@ static TrayHideAppDelegate *g_delegate = nil;
         CGFloat cgScTop = primaryH - NSMaxY(sc.frame);
         CGFloat expectedToggleRightX = scRight - (CGFloat)toggleRightDist;
 
-        // 1. Find TrayHide's toggle chevron on this display.
+        // 1. Find TrayHide's toggle chevron on this display (using live distance + width tie-breaker).
         BOOL foundToggle = NO;
-        CGFloat bestDiff = 36.0;
+        CGFloat bestScore = 24.0;
         ItemRect toggleRect = {0, 0, 0, 0};
 
         for (NSUInteger i = 0; i < itemCount; i++) {
             ItemRect it = items[i];
             if (it.x < scLeft - 2.0 || (it.x + it.w) > scRight + 4.0) continue;
             if (fabs(it.y - cgScTop) > 8.0) continue;
-            CGFloat diff = fabs((it.x + it.w) - expectedToggleRightX);
-            if (diff < bestDiff) {
-                bestDiff = diff;
+            CGFloat posDiff = fabs((it.x + it.w) - expectedToggleRightX);
+            CGFloat widthPenalty = fabs(it.w - toggleExpectedW) * 0.5;
+            CGFloat score = posDiff + widthPenalty;
+            if (posDiff < 24.0 && score < bestScore) {
+                bestScore = score;
                 toggleRect = it;
                 foundToggle = YES;
             }
@@ -418,7 +442,7 @@ static TrayHideAppDelegate *g_delegate = nil;
 
     // Place invisible barrier strictly inside toggleItem's span (togglePos + 12pt),
     // guaranteeing it always sits immediately LEFT of toggleItem and RIGHT of the next icon.
-    double toggleDist = [self toggleRightEdgeDistance];
+    double toggleDist = [self preferredToggleSortKey];
     [[NSUserDefaults standardUserDefaults] setDouble:(toggleDist + 12.0) forKey:kSeparatorPosKey];
 
     NSStatusItem *sep = [bar statusItemWithLength:[self barrierWidthForScreens]];
