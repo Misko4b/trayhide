@@ -57,7 +57,7 @@ fn main() {
     println!("cargo:rustc-link-lib=static=trayhide_native");
 
     // Strictly minimal UI frameworks — ZERO network, ZERO Accessibility, ZERO ScreenCaptureKit!
-    for fw in ["Cocoa", "AppKit", "Foundation", "CoreGraphics"] {
+    for fw in ["Cocoa", "AppKit", "Foundation", "CoreGraphics", "QuartzCore"] {
         println!("cargo:rustc-link-lib=framework={}", fw);
     }
     println!("cargo:rustc-link-lib=objc");

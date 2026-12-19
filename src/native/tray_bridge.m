@@ -1,12 +1,17 @@
 #import "bridge.h"
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <QuartzCore/QuartzCore.h>
 
 static NSString *const kLaunchAgentLabel  = @"com.trayhide.app";
 static NSString *const kToggleAutosave    = @"TrayHideToggle";
 static NSString *const kSeparatorAutosave = @"TrayHideSeparator";
 static NSString *const kTogglePosKey      = @"NSStatusItem Preferred Position TrayHideToggle";
 static NSString *const kSeparatorPosKey   = @"NSStatusItem Preferred Position TrayHideSeparator";
+
+static const CGFloat kFeatherWidth        = 18.0;
+static const CFTimeInterval kExpandDur    = 0.15;
+static const CFTimeInterval kCollapseDur  = 0.13;
 
 static NSString *launch_agent_plist_path(void) {
     return [[NSHomeDirectory() stringByAppendingPathComponent:@"Library/LaunchAgents"]
@@ -62,25 +67,22 @@ int32_t trayhide_macos_set_launch_at_login(int32_t enabled) {
     return [data writeToFile:path atomically:YES] ? 1 : 0;
 }
 
-// Crisp Retina template icon (auto-adapts to Light & Dark macOS menu bars)
-static NSImage *make_chevron_icon(BOOL pointLeft) {
+// Smoothly morphable Retina chevron: t = 0.0 -> `›` (expanded), t = 0.5 -> `|`, t = 1.0 -> `‹` (collapsed)
+static NSImage *make_chevron_icon_morph(CGFloat t) {
+    if (t < 0.0) t = 0.0;
+    if (t > 1.0) t = 1.0;
+    CGFloat xOuter = 5.5 + (10.5 - 5.5) * t;
+    CGFloat xTip   = 10.5 + (5.5 - 10.5) * t;
+
     NSImage *img = [NSImage imageWithSize:NSMakeSize(16, 18) flipped:NO drawingHandler:^BOOL(NSRect rect) {
         [[NSColor blackColor] setStroke];
         NSBezierPath *p = [NSBezierPath bezierPath];
         p.lineWidth = 1.75;
         p.lineCapStyle = NSLineCapStyleRound;
         p.lineJoinStyle = NSLineJoinStyleRound;
-        if (pointLeft) {
-            // ‹ (collapsed: click to reveal hidden icons to the left)
-            [p moveToPoint:NSMakePoint(10.5, 13.5)];
-            [p lineToPoint:NSMakePoint(5.5, 9.0)];
-            [p lineToPoint:NSMakePoint(10.5, 4.5)];
-        } else {
-            // › (expanded: click to hide icons to the left)
-            [p moveToPoint:NSMakePoint(5.5, 13.5)];
-            [p lineToPoint:NSMakePoint(10.5, 9.0)];
-            [p lineToPoint:NSMakePoint(5.5, 4.5)];
-        }
+        [p moveToPoint:NSMakePoint(xOuter, 13.5)];
+        [p lineToPoint:NSMakePoint(xTip, 9.0)];
+        [p lineToPoint:NSMakePoint(xOuter, 4.5)];
         [p stroke];
         return YES;
     }];
@@ -88,17 +90,102 @@ static NSImage *make_chevron_icon(BOOL pointLeft) {
     return img;
 }
 
-// Borderless non-activating curtain window positioned right inside the menu bar (layer 26 = above layer-25 icons, below popups).
-// Used when Reduce Transparency is active for < 1 ms zero-lag hide/reveal (bypasses macOS 26 ControlCenter's 500 ms shrink throttle).
+// GPU-composited curtain window positioned right inside the menu bar (layer 26 = above layer-25 icons, below popups).
+// Supports silky 120Hz feathered horizontal wipe with zero window-frame IPC during animation.
 @interface TrayHideCurtainPanel : NSPanel
+@property (nonatomic, strong) CALayer *wipeContainer;
+@property (nonatomic, strong) CALayer *solidLayer;
+@property (nonatomic, strong) CAGradientLayer *featherLayer;
+- (void)applySolidRGB:(CGFloat)rgb;
+- (void)layoutWipeLayersForSize:(NSSize)size;
+- (CGFloat)currentTranslationX;
 @end
 
 @implementation TrayHideCurtainPanel
+
+- (instancetype)initCurtain {
+    self = [super initWithContentRect:NSMakeRect(0, 0, 10, 30)
+                            styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                              backing:NSBackingStoreBuffered
+                                defer:NO];
+    if (self) {
+        self.level = (NSWindowLevel)(CGWindowLevelForKey(kCGStatusWindowLevelKey) + 1);
+        self.opaque = NO;
+        self.backgroundColor = [NSColor clearColor];
+        self.hasShadow = NO;
+        self.ignoresMouseEvents = NO;
+        self.hidesOnDeactivate = NO;
+        self.collectionBehavior = (NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                   NSWindowCollectionBehaviorStationary |
+                                   NSWindowCollectionBehaviorIgnoresCycle);
+
+        NSView *cv = self.contentView;
+        cv.wantsLayer = YES;
+        cv.layer.masksToBounds = YES;
+        cv.layer.backgroundColor = CGColorGetConstantColor(kCGColorClear);
+
+        self.wipeContainer = [CALayer layer];
+        self.wipeContainer.actions = @{
+            @"position": [NSNull null],
+            @"bounds": [NSNull null],
+            @"frame": [NSNull null],
+            @"transform": [NSNull null],
+            @"opacity": [NSNull null],
+        };
+
+        self.solidLayer = [CALayer layer];
+        self.solidLayer.actions = self.wipeContainer.actions;
+
+        self.featherLayer = [CAGradientLayer layer];
+        self.featherLayer.actions = self.wipeContainer.actions;
+        self.featherLayer.startPoint = CGPointMake(0.0, 0.5);
+        self.featherLayer.endPoint   = CGPointMake(1.0, 0.5);
+
+        [self.wipeContainer addSublayer:self.solidLayer];
+        [self.wipeContainer addSublayer:self.featherLayer];
+        [cv.layer addSublayer:self.wipeContainer];
+    }
+    return self;
+}
+
 - (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)screen {
     return frameRect;
 }
 - (BOOL)canBecomeKeyWindow { return NO; }
 - (BOOL)canBecomeMainWindow { return NO; }
+
+- (void)applySolidRGB:(CGFloat)rgb {
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGFloat solidComp[4] = { rgb, rgb, rgb, 1.0 };
+    CGFloat clearComp[4] = { rgb, rgb, rgb, 0.0 };
+    CGColorRef solid = CGColorCreate(cs, solidComp);
+    CGColorRef clear = CGColorCreate(cs, clearComp);
+
+    self.solidLayer.backgroundColor = solid;
+    self.featherLayer.colors = @[ (__bridge id)solid, (__bridge id)clear ];
+
+    CGColorRelease(solid);
+    CGColorRelease(clear);
+    CGColorSpaceRelease(cs);
+}
+
+- (void)layoutWipeLayersForSize:(NSSize)size {
+    CGFloat totalW = size.width + kFeatherWidth;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.wipeContainer.anchorPoint = CGPointMake(0.0, 0.0);
+    self.wipeContainer.bounds      = CGRectMake(0, 0, totalW, size.height);
+    self.wipeContainer.position    = CGPointMake(0, 0);
+    self.solidLayer.frame          = CGRectMake(0, 0, size.width, size.height);
+    self.featherLayer.frame        = CGRectMake(size.width, 0, kFeatherWidth, size.height);
+    [CATransaction commit];
+}
+
+- (CGFloat)currentTranslationX {
+    CALayer *pres = self.wipeContainer.presentationLayer ?: self.wipeContainer;
+    return pres.transform.m41;
+}
+
 @end
 
 @interface TrayHideAppDelegate : NSObject <NSApplicationDelegate>
@@ -106,6 +193,10 @@ static NSImage *make_chevron_icon(BOOL pointLeft) {
 @property (nonatomic, strong) NSStatusItem *separatorItem; // Fallback for translucent menu bars
 @property (nonatomic, strong) NSMutableArray<TrayHideCurtainPanel *> *curtainPanels;
 @property (nonatomic, strong) NSTimer *curtainSyncTimer;
+@property (nonatomic, strong) NSTimer *chevronAnimTimer;
+@property (nonatomic, assign) CGFloat chevronMorph; // 0.0 = › (expanded), 1.0 = ‹ (collapsed)
+@property (nonatomic, assign) NSUInteger animGeneration;
+
 @property (nonatomic, strong) NSMenu *contextMenu;
 @property (nonatomic, strong) NSMenuItem *miToggle;
 @property (nonatomic, strong) NSMenuItem *miAutoOff;
@@ -182,17 +273,18 @@ static TrayHideAppDelegate *g_delegate = nil;
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     self.curtainPanels = [NSMutableArray array];
+    self.chevronMorph = 0.0;
     [self buildContextMenu];
 
     NSStatusBar *bar = [NSStatusBar systemStatusBar];
 
     self.toggleItem = [bar statusItemWithLength:22.0];
     self.toggleItem.autosaveName = kToggleAutosave;
-    self.toggleItem.button.image = make_chevron_icon(NO);
+    self.toggleItem.button.image = make_chevron_icon_morph(0.0);
     self.toggleItem.button.toolTip = @"TrayHide — Left-click: hide/show icons to the left · ⌘+drag to reposition · Right-click: settings";
     self.toggleItem.button.target = self;
     self.toggleItem.button.action = @selector(onToggleClicked:);
-    // Fire immediately on mouse-down for zero-latency click feel (macOS intercepts ⌘+drag at WindowServer level).
+    // Fire immediately on mouse-down for zero-latency feel (macOS intercepts ⌘+drag at WindowServer level).
     [self.toggleItem.button sendActionOn:(NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown)];
 
     NSNotificationCenter *wsnc = [[NSWorkspace sharedWorkspace] notificationCenter];
@@ -210,34 +302,67 @@ static TrayHideAppDelegate *g_delegate = nil;
                                                             name:@"AppleInterfaceThemeChangedNotification"
                                                           object:nil];
 
-    // Let macOS finish restoring autosaveName position before applying initial collapsed state.
+    // Let macOS finish restoring autosaveName position before applying initial collapsed state (no startup animation).
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.65 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self applyCollapsed:(self.initialCollapsed != 0)
                     autohide:self.initialAutohide
               startCollapsed:(self.initialStartCollapsed != 0)
                        login:(self.initialLogin != 0)
-              armAutohideNow:NO];
+              armAutohideNow:NO
+                    animated:NO];
     });
 }
 
 - (BOOL)useInstantCurtainMode {
-    // When Reduce Transparency is enabled, the menu bar is a pixel-uniform solid color ->
-    // borderless level-26 curtain is 100% seamless and hides/reveals in < 1 ms on every display!
     return [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceTransparency];
 }
 
-- (NSColor *)solidMenuBarColor {
+- (CGFloat)solidMenuBarRGB {
     NSAppearance *app = self.toggleItem.button.effectiveAppearance ?: NSApp.effectiveAppearance;
     NSAppearanceName best = [app bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]];
     if ([best isEqualToString:NSAppearanceNameDarkAqua]) {
-        // Exact sRGB color of macOS Dark Mode menu bar with Reduce Transparency (#202020)
-        return [NSColor colorWithSRGBRed:(32.0 / 255.0) green:(32.0 / 255.0) blue:(32.0 / 255.0) alpha:1.0];
+        // Exact sRGB match for macOS Dark Mode menu bar with Reduce Transparency (#202020)
+        return 32.0 / 255.0;
     }
-    return [NSColor colorWithSRGBRed:(246.0 / 255.0) green:(246.0 / 255.0) blue:(246.0 / 255.0) alpha:1.0];
+    return 246.0 / 255.0;
+}
+
+- (void)animateChevronToCollapsed:(BOOL)collapsed animated:(BOOL)animated {
+    if (self.chevronAnimTimer) {
+        [self.chevronAnimTimer invalidate];
+        self.chevronAnimTimer = nil;
+    }
+    CGFloat target = collapsed ? 1.0 : 0.0;
+    if (!animated || fabs(self.chevronMorph - target) < 0.01) {
+        self.chevronMorph = target;
+        self.toggleItem.button.image = make_chevron_icon_morph(target);
+        return;
+    }
+
+    CGFloat start = self.chevronMorph;
+    CFTimeInterval t0 = CACurrentMediaTime();
+    CFTimeInterval dur = collapsed ? kCollapseDur : kExpandDur;
+
+    self.chevronAnimTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0)
+                                                            repeats:YES
+                                                              block:^(NSTimer * _Nonnull timer) {
+        CFTimeInterval elapsed = CACurrentMediaTime() - t0;
+        CGFloat u = (CGFloat)(elapsed / dur);
+        if (u >= 1.0) {
+            self.chevronMorph = target;
+            self.toggleItem.button.image = make_chevron_icon_morph(target);
+            [timer invalidate];
+            self.chevronAnimTimer = nil;
+            return;
+        }
+        // Smooth cubic ease-out
+        CGFloat eased = 1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u);
+        self.chevronMorph = start + (target - start) * eased;
+        self.toggleItem.button.image = make_chevron_icon_morph(self.chevronMorph);
+    }];
 }
 
 - (double)toggleRightEdgeDistance {
-    // Prefer macOS's canonical autosaveName sort key (invariant across multi-monitor DPI/widths).
     NSNumber *pref = [[NSUserDefaults standardUserDefaults] objectForKey:kTogglePosKey];
     if (pref != nil && pref.doubleValue > 0.0) {
         return pref.doubleValue;
@@ -264,49 +389,80 @@ static TrayHideAppDelegate *g_delegate = nil;
 
 - (TrayHideCurtainPanel *)curtainPanelAtIndex:(NSUInteger)idx {
     while (self.curtainPanels.count <= idx) {
-        TrayHideCurtainPanel *p = [[TrayHideCurtainPanel alloc]
-            initWithContentRect:NSMakeRect(0, 0, 10, 30)
-                      styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
-                        backing:NSBackingStoreBuffered
-                          defer:NO];
-        p.level = (NSWindowLevel)(CGWindowLevelForKey(kCGStatusWindowLevelKey) + 1);
-        p.opaque = YES;
-        p.hasShadow = NO;
-        p.ignoresMouseEvents = NO;
-        p.hidesOnDeactivate = NO;
-        p.collectionBehavior = (NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                NSWindowCollectionBehaviorStationary |
-                                NSWindowCollectionBehaviorIgnoresCycle);
-        [self.curtainPanels addObject:p];
+        [self.curtainPanels addObject:[[TrayHideCurtainPanel alloc] initCurtain]];
     }
     return self.curtainPanels[idx];
 }
 
-- (void)hideAllCurtains {
+- (void)stopCurtainSyncTimer {
     if (self.curtainSyncTimer) {
         [self.curtainSyncTimer invalidate];
         self.curtainSyncTimer = nil;
     }
-    for (TrayHideCurtainPanel *p in self.curtainPanels) {
-        [p orderOut:nil];
-    }
 }
 
-- (void)updateCurtains {
+- (void)hideAllCurtainsAnimated:(BOOL)animated {
+    [self stopCurtainSyncTimer];
+    self.animGeneration += 1;
+    NSUInteger gen = self.animGeneration;
+
+    if (!animated) {
+        for (TrayHideCurtainPanel *p in self.curtainPanels) {
+            [p.wipeContainer removeAllAnimations];
+            [p orderOut:nil];
+        }
+        return;
+    }
+
+    // Reveal icons immediately for mouse clicks even while the 150ms velvet wipe is sliding left!
+    CAMediaTimingFunction *ease = [CAMediaTimingFunction functionWithControlPoints:0.16f :1.0f :0.30f :1.0f];
+
+    for (TrayHideCurtainPanel *p in self.curtainPanels) {
+        if (!p.isVisible) continue;
+        p.ignoresMouseEvents = YES;
+
+        CGFloat fromTx = [p currentTranslationX];
+        CGFloat toTx   = -(p.frame.size.width + kFeatherWidth);
+
+        [CATransaction begin];
+        [CATransaction setAnimationDuration:kExpandDur];
+        [CATransaction setAnimationTimingFunction:ease];
+        [CATransaction setCompletionBlock:^{
+            if (self.animGeneration == gen && !self.isCollapsed) {
+                [p orderOut:nil];
+            }
+        }];
+
+        CABasicAnimation *slide = [CABasicAnimation animationWithKeyPath:@"transform.translation.x"];
+        slide.fromValue = @(fromTx);
+        slide.toValue   = @(toTx);
+        slide.duration  = kExpandDur;
+        slide.timingFunction = ease;
+
+        p.wipeContainer.transform = CATransform3DMakeTranslation(toTx, 0, 0);
+        [p.wipeContainer addAnimation:slide forKey:@"trayhide.wipe"];
+        [CATransaction commit];
+    }
+    [CATransaction flush];
+}
+
+- (void)updateCurtainsAnimated:(BOOL)animated {
     if (!self.isCollapsed || ![self useInstantCurtainMode]) {
-        [self hideAllCurtains];
+        [self hideAllCurtainsAnimated:animated];
         return;
     }
 
     NSArray<NSScreen *> *screens = [NSScreen screens];
     if (screens.count == 0) {
-        [self hideAllCurtains];
+        [self hideAllCurtainsAnimated:NO];
         return;
     }
 
+    self.animGeneration += 1;
+
     CGFloat primaryH = screens.firstObject.frame.size.height;
     double toggleRightDist = [self toggleRightEdgeDistance];
-    NSColor *bgColor = [self solidMenuBarColor];
+    CGFloat rgb = [self solidMenuBarRGB];
 
     // Query onscreen layer-25 menu bar status items (requires ZERO macOS permissions).
     CFArrayRef rawList = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
@@ -331,6 +487,7 @@ static TrayHideAppDelegate *g_delegate = nil;
         }
     }
 
+    CAMediaTimingFunction *ease = [CAMediaTimingFunction functionWithControlPoints:0.22f :1.0f :0.36f :1.0f];
     NSUInteger panelIdx = 0;
 
     for (NSScreen *sc in screens) {
@@ -339,7 +496,6 @@ static TrayHideAppDelegate *g_delegate = nil;
         CGFloat cgScTop = primaryH - NSMaxY(sc.frame);
         CGFloat expectedToggleRightX = scRight - (CGFloat)toggleRightDist;
 
-        // 1. Find TrayHide's toggle chevron on this display.
         BOOL foundToggle = NO;
         CGFloat bestDiff = 36.0;
         ItemRect toggleRect = {0, 0, 0, 0};
@@ -356,12 +512,8 @@ static TrayHideAppDelegate *g_delegate = nil;
             }
         }
 
-        if (!foundToggle) {
-            // Menu bar is hidden on this display (e.g. fullscreen game/video) -> keep curtain hidden.
-            continue;
-        }
+        if (!foundToggle) continue;
 
-        // 2. Find bounding span of every status icon strictly to the LEFT of the chevron on this display.
         BOOL foundHidden = NO;
         CGFloat minLeftX = toggleRect.x;
 
@@ -388,14 +540,49 @@ static TrayHideAppDelegate *g_delegate = nil;
         NSRect frame = NSMakeRect(curtainLeft, cocoaY, curtainW, toggleRect.h);
 
         TrayHideCurtainPanel *p = [self curtainPanelAtIndex:panelIdx++];
-        p.backgroundColor = bgColor;
+        BOOL wasVisible = p.isVisible;
+        CGFloat prevTx = wasVisible ? [p currentTranslationX] : -(curtainW + kFeatherWidth);
+
+        [p applySolidRGB:rgb];
         if (!NSEqualRects(p.frame, frame)) {
             [p setFrame:frame display:NO];
         }
-        [p orderFrontRegardless];
+        [p layoutWipeLayersForSize:frame.size];
+        p.ignoresMouseEvents = NO;
+
+        if (animated) {
+            CGFloat fromTx = wasVisible ? prevTx : -(curtainW + kFeatherWidth);
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            p.wipeContainer.transform = CATransform3DMakeTranslation(fromTx, 0, 0);
+            [CATransaction commit];
+
+            [p orderFrontRegardless];
+
+            [CATransaction begin];
+            [CATransaction setAnimationDuration:kCollapseDur];
+            [CATransaction setAnimationTimingFunction:ease];
+
+            CABasicAnimation *slide = [CABasicAnimation animationWithKeyPath:@"transform.translation.x"];
+            slide.fromValue = @(fromTx);
+            slide.toValue   = @(0.0);
+            slide.duration  = kCollapseDur;
+            slide.timingFunction = ease;
+
+            p.wipeContainer.transform = CATransform3DIdentity;
+            [p.wipeContainer addAnimation:slide forKey:@"trayhide.wipe"];
+            [CATransaction commit];
+            [CATransaction flush];
+        } else {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            [p.wipeContainer removeAllAnimations];
+            p.wipeContainer.transform = CATransform3DIdentity;
+            [CATransaction commit];
+            [p orderFrontRegardless];
+        }
     }
 
-    // Hide any unused panels (e.g., fullscreen display or disconnected monitor)
     for (NSUInteger i = panelIdx; i < self.curtainPanels.count; i++) {
         [self.curtainPanels[i] orderOut:nil];
     }
@@ -404,7 +591,7 @@ static TrayHideAppDelegate *g_delegate = nil;
         self.curtainSyncTimer = [NSTimer scheduledTimerWithTimeInterval:1.5
                                                                 repeats:YES
                                                                   block:^(NSTimer * _Nonnull timer) {
-            [self updateCurtains];
+            [self updateCurtainsAnimated:NO];
         }];
     }
 }
@@ -416,8 +603,6 @@ static TrayHideAppDelegate *g_delegate = nil;
         self.separatorItem = nil;
     }
 
-    // Place invisible barrier strictly inside toggleItem's span (togglePos + 12pt),
-    // guaranteeing it always sits immediately LEFT of toggleItem and RIGHT of the next icon.
     double toggleDist = [self toggleRightEdgeDistance];
     [[NSUserDefaults standardUserDefaults] setDouble:(toggleDist + 12.0) forKey:kSeparatorPosKey];
 
@@ -440,9 +625,9 @@ static TrayHideAppDelegate *g_delegate = nil;
     if (!self.isCollapsed) return;
     if ([self useInstantCurtainMode]) {
         [self removeHiddenSeparator];
-        [self updateCurtains];
+        [self updateCurtainsAnimated:NO];
     } else {
-        [self hideAllCurtains];
+        [self hideAllCurtainsAnimated:NO];
         if (!self.separatorItem) {
             [self installHiddenSeparator];
         }
@@ -472,7 +657,9 @@ static TrayHideAppDelegate *g_delegate = nil;
               autohide:(int32_t)autohideSec
         startCollapsed:(BOOL)startCollapsed
                  login:(BOOL)login
-        armAutohideNow:(BOOL)armAutohide {
+        armAutohideNow:(BOOL)armAutohide
+              animated:(BOOL)animated {
+    BOOL stateChanged = (self.isCollapsed != collapsed);
     self.autohideSeconds = autohideSec;
     self.isCollapsed = collapsed;
 
@@ -480,17 +667,17 @@ static TrayHideAppDelegate *g_delegate = nil;
         [self cancelAutohideTimer];
         if ([self useInstantCurtainMode]) {
             [self removeHiddenSeparator];
-            [self updateCurtains];
+            [self updateCurtainsAnimated:(animated && stateChanged)];
         } else {
-            [self hideAllCurtains];
+            [self hideAllCurtainsAnimated:NO];
             [self installHiddenSeparator];
         }
-        self.toggleItem.button.image = make_chevron_icon(YES); // ‹
+        [self animateChevronToCollapsed:YES animated:(animated && stateChanged)];
         self.miToggle.title = @"Show Hidden Icons";
     } else {
-        [self hideAllCurtains];
+        [self hideAllCurtainsAnimated:(animated && stateChanged)];
         [self removeHiddenSeparator];
-        self.toggleItem.button.image = make_chevron_icon(NO);  // ›
+        [self animateChevronToCollapsed:NO animated:(animated && stateChanged)];
         self.miToggle.title = @"Hide Icons";
         if (armAutohide) {
             [self scheduleAutohideIfNeeded];
@@ -539,7 +726,7 @@ static TrayHideAppDelegate *g_delegate = nil;
 - (void)onToggleStartCollapsed:(id)s { trayhide_rust_on_action(TRAYHIDE_ACT_TOGGLE_START_HID, 0); }
 - (void)onToggleLogin:(id)s          { trayhide_rust_on_action(TRAYHIDE_ACT_TOGGLE_LOGIN, 0); }
 - (void)onQuit:(id)s {
-    [self hideAllCurtains];
+    [self hideAllCurtainsAnimated:NO];
     [self removeHiddenSeparator];
     [NSApp terminate:nil];
 }
@@ -555,7 +742,8 @@ void trayhide_macos_apply_state(int32_t is_collapsed,
                           autohide:autohide_seconds
                     startCollapsed:(start_collapsed != 0)
                              login:(launch_at_login != 0)
-                    armAutohideNow:YES];
+                    armAutohideNow:YES
+                          animated:YES];
     };
     if ([NSThread isMainThread]) {
         blk();
